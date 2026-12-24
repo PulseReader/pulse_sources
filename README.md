@@ -11,7 +11,7 @@ pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", br
 let this_computer = Arc::new(LocalFiles::new());
 ```
 
-A log that is renamed while being read is still read as itself, because files are followed by their number on disk, not only by name. New lines are found by checking the file several times a second.
+A log that is renamed while being read is still read as itself, because files are followed by their number on disk, not only by name. The live file is watched (inotify on Linux, kqueue on macOS), so new lines are read as soon as they're written. It is also checked several times a second, for disks that send no notice of changes.
 
 ## Compressed files
 

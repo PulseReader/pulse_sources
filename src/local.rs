@@ -8,13 +8,12 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
     time::{Duration, UNIX_EPOCH},
 };
 
 use pulse_core::{FileInfo, FileSet, Millis, Place, Problem, ProblemKind, Reader, base_name};
 
-use crate::{Unpacked, decode::compressed};
+use crate::{Unpacked, decode::compressed, watch::Watch};
 
 #[derive(Clone, Default)]
 pub struct LocalFiles {
@@ -43,6 +42,7 @@ impl Place for LocalFiles {
             .and_then(|file| Path::new(&file.path).parent())
             .ok_or_else(|| gone(&set.name))?;
         Ok(Box::new(LocalReader {
+            watch: Watch::new(folder.join(&set.name)),
             folder: folder.to_path_buf(),
             name: set.name.clone(),
             unpacked: self.unpacked.clone(),
@@ -56,6 +56,7 @@ struct LocalReader {
     name: String,
     unpacked: Arc<Unpacked>,
     copy: Option<(FileInfo, File, u64)>,
+    watch: Watch,
 }
 
 impl LocalReader {
@@ -140,7 +141,7 @@ impl Reader for LocalReader {
     }
 
     fn wait(&mut self, longest: Duration) {
-        thread::sleep(longest);
+        self.watch.wait(longest);
     }
 
     fn unpacked_size(&mut self, file: &FileInfo) -> Result<Option<u64>, Problem> {

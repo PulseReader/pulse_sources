@@ -7,6 +7,8 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 use bzip2::write::BzEncoder;
@@ -310,4 +312,60 @@ fn the_oldest_copy_makes_room_and_one_too_big_is_refused() {
     assert!(problem.what.contains("too big"), "{problem:?}");
     assert!(copies(&scratch.unpacked()).len() <= 1);
     assert!(read(&mut reader, first, 0).starts_with('a'));
+}
+
+fn waited(reader: &mut Box<dyn Reader>, longest: Duration) -> Duration {
+    let started = Instant::now();
+    reader.wait(longest);
+    started.elapsed()
+}
+
+#[test]
+fn waiting_ends_as_soon_as_the_live_file_is_written() {
+    let scratch = Scratch::new();
+    scratch.write("app.log", b"one\n");
+    let place = LocalFiles::new();
+    let (mut reader, _) = open(&place, &scratch.logs(), "app.log");
+    let long = Duration::from_secs(10);
+    let soon = Duration::from_secs(2);
+    let append = |name: &str, after: u64| {
+        let path = scratch.0.join("logs").join(name);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(after));
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"more\n").unwrap();
+        })
+    };
+    reader.wait(long);
+    assert!(waited(&mut reader, Duration::from_millis(400)) >= Duration::from_millis(390));
+
+    let writer = append("app.log", 200);
+    let took = waited(&mut reader, long);
+    assert!(
+        took >= Duration::from_millis(150) && took < soon,
+        "{took:?}"
+    );
+    writer.join().unwrap();
+
+    scratch.rename("app.log", "app.log.1");
+    assert!(waited(&mut reader, long) < soon);
+    scratch.write("app.log", b"new\n");
+    reader.wait(long);
+    reader.wait(Duration::from_millis(200));
+    let writer = append("app.log", 200);
+    assert!(waited(&mut reader, long) < soon);
+    writer.join().unwrap();
+}
+
+#[test]
+fn reading_does_not_end_a_wait() {
+    let scratch = Scratch::new();
+    scratch.write("app.log", b"one\n");
+    let place = LocalFiles::new();
+    let (mut reader, files) = open(&place, &scratch.logs(), "app.log");
+    reader.wait(Duration::from_secs(10));
+    reader.wait(Duration::from_millis(100));
+    assert_eq!(read(&mut reader, &files[0], 0), "one\n");
+    reader.files().unwrap();
+    assert!(waited(&mut reader, Duration::from_millis(400)) >= Duration::from_millis(390));
 }

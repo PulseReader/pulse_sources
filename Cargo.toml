@@ -12,4 +12,5 @@ flate2 = "1"
 libc = "0.2"
 liblzma = { version = "0.4", features = ["static"] }
 lz4_flex = "0.14"
+notify = { version = "9", default-features = false, features = ["macos_kqueue"] }
 zstd = "0.14"
