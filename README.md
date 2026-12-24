@@ -1,0 +1,31 @@
+# pulse_sources
+
+Lists and reads PulseReader's log files on this computer, including compressed ones. It is the `Place` that `pulse_engine` uses for this computer.
+
+```toml
+[dependencies]
+pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", branch = "main" }
+```
+
+```rust
+let this_computer = Arc::new(LocalFiles::new());
+```
+
+A log that is renamed while being read is still read as itself, because files are followed by their number on disk, not only by name. New lines are found by checking the file several times a second.
+
+## Compressed files
+
+`.gz`, `.bz2`, `.xz`, `.zst` and `.lz4` files are unpacked into a `PulseReader` folder inside the temporary folder, so they can be read from any point.
+
+- Only your account can open it: folders are `700` and files `600`.
+- Each running program has its own subfolder. It is removed on quit, and one left by a crash is removed at the next start.
+- Each program may keep 2 GB, and the least recently used copy goes first. A log that unpacks to more than that is reported, not half unpacked.
+- A file that is damaged or cut short is reported.
+
+`Unpacked` can be used on its own, for files that arrive some other way.
+
+zstd and liblzma are built from source, so no Homebrew libraries are needed.
+
+```sh
+cargo test
+```
