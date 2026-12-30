@@ -15,6 +15,7 @@ pub const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
 const CHUNK: usize = 256 * 1024;
 const LOCK: &str = "lock";
+const TRIES: u32 = 64;
 
 pub struct Unpacked {
     base: PathBuf,
@@ -49,7 +50,8 @@ impl Default for Unpacked {
 
 impl Unpacked {
     pub fn new() -> Self {
-        Self::at(std::env::temp_dir().join("PulseReader"), LIMIT)
+        let user = unsafe { libc::geteuid() };
+        Self::at(folder_in(&std::env::temp_dir(), user), LIMIT)
     }
 
     pub fn at(base: impl Into<PathBuf>, limit: u64) -> Self {
@@ -212,6 +214,27 @@ fn failed(name: &str, error: &io::Error) -> Problem {
     }
 }
 
+fn folder_in(temp: &Path, user: u32) -> PathBuf {
+    let private =
+        fs::metadata(temp).is_ok_and(|found| found.uid() == user && found.mode() & 0o022 == 0);
+    let first = if private {
+        "PulseReader".to_string()
+    } else {
+        format!("PulseReader-{user}")
+    };
+    let usable = |folder: &PathBuf| match fs::symlink_metadata(folder) {
+        Ok(held) => held.is_dir() && held.uid() == user,
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    };
+    (0..TRIES)
+        .map(|n| match n {
+            0 => temp.join(&first),
+            n => temp.join(format!("{first}-{n}")),
+        })
+        .find(usable)
+        .unwrap_or_else(|| temp.join(&first))
+}
+
 fn private(folder: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => Ok(()),
@@ -251,4 +274,35 @@ fn sweep(base: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_user_of_a_shared_temporary_folder_gets_their_own() {
+        let user = unsafe { libc::geteuid() };
+        let temp = std::env::temp_dir().join(format!("pulse_sources-temp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let open_to = |mode| fs::set_permissions(&temp, fs::Permissions::from_mode(mode)).unwrap();
+
+        open_to(0o700);
+        assert_eq!(folder_in(&temp, user), temp.join("PulseReader"));
+
+        open_to(0o1777);
+        let own = temp.join(format!("PulseReader-{user}"));
+        assert_eq!(folder_in(&temp, user), own);
+        private(&own).unwrap();
+        assert_eq!(fs::metadata(&own).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(folder_in(&temp, user), own);
+
+        fs::remove_dir(&own).unwrap();
+        std::os::unix::fs::symlink(&temp, &own).unwrap();
+        let next = temp.join(format!("PulseReader-{user}-1"));
+        assert_eq!(folder_in(&temp, user), next);
+        assert!(private(&own).is_err());
+        fs::remove_dir_all(&temp).unwrap();
+    }
 }

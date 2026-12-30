@@ -11,7 +11,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use pulse_core::{FileInfo, FileSet, Millis, Place, Problem, ProblemKind, Reader, base_name};
+use pulse_core::{FileInfo, FileSet, Kept, Millis, Place, Problem, ProblemKind, Reader, base_name};
 
 use crate::{Unpacked, decode::compressed, watch::Watch};
 
@@ -142,6 +142,14 @@ impl Reader for LocalReader {
 
     fn wait(&mut self, longest: Duration) {
         self.watch.wait(longest);
+    }
+
+    fn hold(&mut self, file: &FileInfo) -> Result<Option<Arc<dyn Kept>>, Problem> {
+        if compressed(&file.name) {
+            return Ok(None);
+        }
+        let open = self.open(file)?;
+        Ok(open.map(|(open, _)| Arc::new(open) as Arc<dyn Kept>))
     }
 
     fn unpacked_size(&mut self, file: &FileInfo) -> Result<Option<u64>, Problem> {

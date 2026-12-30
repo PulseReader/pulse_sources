@@ -15,7 +15,7 @@ A log that is renamed while being read is still read as itself, because files ar
 
 ## Compressed files
 
-`.gz`, `.bz2`, `.xz`, `.zst` and `.lz4` files are unpacked into a `PulseReader` folder inside the temporary folder, so they can be read from any point.
+`.gz`, `.bz2`, `.xz`, `.zst` and `.lz4` files are unpacked into a `PulseReader` folder inside the temporary folder, so they can be read from any point. Where other users can write to the temporary folder, as with `/tmp` on Linux, the folder is `PulseReader-<user id>`, so each user has their own.
 
 - Only your account can open it: folders are `700` and files `600`.
 - Each running program has its own subfolder. It is removed on quit, and one left by a crash is removed at the next start.
