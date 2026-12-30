@@ -1,6 +1,16 @@
-# pulse_sources
+<p align="center">
+  <img src="docs/logo.svg" alt="PulseReader logo" width="96">
+</p>
 
-Lists and reads PulseReader's log files on this computer, including compressed ones. It is the `Place` that `pulse_engine` uses for this computer.
+<h1 align="center">pulse_sources</h1>
+
+<p align="center">Reads <a href="https://github.com/PulseReader/pulse_app">PulseReader</a>'s log files on this computer, including rotated and compressed ones.</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/PulseReader/pulse_app/main/docs/viewer.png" alt="PulseReader showing api.log and its rotated files from this computer as one log" width="80%">
+</p>
+
+It is the `Place` that `pulse_engine` uses for this computer.
 
 ```toml
 [dependencies]
