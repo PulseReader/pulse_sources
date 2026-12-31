@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
 };
 
 use pulse_core::{Problem, ProblemKind};
@@ -21,12 +21,16 @@ pub struct Unpacked {
     base: PathBuf,
     limit: u64,
     state: Mutex<State>,
+    done: Condvar,
 }
 
 #[derive(Default)]
 struct State {
     own: Option<Own>,
     copies: HashMap<String, Kept>,
+    making: HashSet<String>,
+    total: u64,
+    pending: u64,
     made: u64,
     clock: u64,
 }
@@ -63,6 +67,7 @@ impl Unpacked {
             base,
             limit,
             state: Mutex::default(),
+            done: Condvar::new(),
         }
     }
 
@@ -72,34 +77,91 @@ impl Unpacked {
         name: &str,
         packed: impl FnOnce() -> Result<Box<dyn Read>, Problem>,
     ) -> Result<(File, u64), Problem> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clock += 1;
-        let now = state.clock;
-        if let Some(kept) = state.copies.get_mut(key) {
-            kept.used = now;
-            if let Ok(file) = File::open(&kept.path) {
-                return Ok((file, kept.size));
+        self.keep(key, name, || {
+            decoder(name, packed()?).map_err(|_| broken(name))
+        })
+    }
+
+    pub fn keep(
+        &self,
+        key: &str,
+        name: &str,
+        plain: impl FnOnce() -> Result<Box<dyn Read>, Problem>,
+    ) -> Result<(File, u64), Problem> {
+        let mut state = self.lock();
+        loop {
+            if let Some(found) = found(&mut state, key) {
+                return Ok(found);
             }
-            state.copies.remove(key);
+            if !state.making.contains(key) {
+                break;
+            }
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         let folder = self
             .folder(&mut state)
             .map_err(|error| failed(name, &error))?;
         state.made += 1;
         let path = folder.join(state.made.to_string());
-        let size = self
-            .unpack(&mut state, name, packed()?, &path)
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
-            })?;
-        let file = File::open(&path).map_err(|error| failed(name, &error))?;
-        let kept = Kept {
+        state.making.insert(key.into());
+        drop(state);
+        let mut making = Making {
+            unpacked: self,
+            key,
             path,
-            size,
-            used: now,
+            written: 0,
+            kept: false,
         };
-        state.copies.insert(key.into(), kept);
+        making.write(name, plain()?)?;
+        let file = File::open(&making.path).map_err(|error| failed(name, &error))?;
+        let size = making.written;
+        let mut state = self.lock();
+        state.clock += 1;
+        let kept = Kept {
+            path: making.path.clone(),
+            size,
+            used: state.clock,
+        };
+        state.pending = state.pending.saturating_sub(size);
+        state.total += size;
+        if let Some(old) = state.copies.insert(key.into(), kept) {
+            state.total = state.total.saturating_sub(old.size);
+            let _ = fs::remove_file(old.path);
+        }
+        making.kept = true;
+        drop(state);
         Ok((file, size))
+    }
+
+    pub fn holds(&self, key: &str) -> bool {
+        let state = self.lock();
+        state.copies.contains_key(key) || state.making.contains(key)
+    }
+
+    pub fn find(&self, key: &str) -> Option<(File, u64)> {
+        found(&mut self.lock(), key)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn make_room(&self, state: &mut State) {
+        while state.total + state.pending > self.limit {
+            let oldest = state
+                .copies
+                .iter()
+                .min_by_key(|(_, kept)| kept.used)
+                .map(|(key, _)| key.clone());
+            let Some(gone) = oldest.and_then(|key| state.copies.remove(&key)) else {
+                break;
+            };
+            state.total = state.total.saturating_sub(gone.size);
+            let _ = fs::remove_file(gone.path);
+        }
     }
 
     fn folder(&self, state: &mut State) -> io::Result<PathBuf> {
@@ -109,6 +171,7 @@ impl Unpacked {
             }
             state.own = None;
             state.copies.clear();
+            state.total = 0;
         }
         private(&self.base)?;
         let guard = lock_file(&self.base.join(LOCK))?;
@@ -130,54 +193,60 @@ impl Unpacked {
         });
         Ok(folder)
     }
+}
 
-    fn unpack(
-        &self,
-        state: &mut State,
-        name: &str,
-        packed: Box<dyn Read>,
-        path: &Path,
-    ) -> Result<u64, Problem> {
-        let mut plain = decoder(name, packed).map_err(|_| broken(name))?;
+struct Making<'a> {
+    unpacked: &'a Unpacked,
+    key: &'a str,
+    path: PathBuf,
+    written: u64,
+    kept: bool,
+}
+
+impl Making<'_> {
+    fn write(&mut self, name: &str, mut plain: Box<dyn Read>) -> Result<(), Problem> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(path)
+            .open(&self.path)
             .map_err(|error| failed(name, &error))?;
-        let mut held: u64 = state.copies.values().map(|kept| kept.size).sum();
         let mut buffer = vec![0; CHUNK];
-        let mut size = 0;
         loop {
             let read = match plain.read(&mut buffer) {
-                Ok(0) => return Ok(size),
+                Ok(0) => return Ok(()),
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return Err(broken(name)),
+                Err(error) => return Err(reason(name, &error)),
             };
-            size += read as u64;
-            if size > self.limit {
+            if self.written + read as u64 > self.unpacked.limit {
                 return Err(Problem::new(
                     ProblemKind::Unreadable,
                     format!("{name} is too big to unpack."),
                     "Unpack it yourself, then add the unpacked file.",
                 ));
             }
-            while held + size > self.limit {
-                let oldest = state
-                    .copies
-                    .iter()
-                    .min_by_key(|(_, kept)| kept.used)
-                    .map(|(key, _)| key.clone());
-                let Some(gone) = oldest.and_then(|key| state.copies.remove(&key)) else {
-                    break;
-                };
-                held -= gone.size;
-                let _ = fs::remove_file(gone.path);
-            }
+            self.written += read as u64;
+            let mut state = self.unpacked.lock();
+            state.pending += read as u64;
+            self.unpacked.make_room(&mut state);
+            drop(state);
             file.write_all(&buffer[..read])
                 .map_err(|error| failed(name, &error))?;
         }
+    }
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        let mut state = self.unpacked.lock();
+        state.making.remove(self.key);
+        if !self.kept {
+            state.pending = state.pending.saturating_sub(self.written);
+            let _ = fs::remove_file(&self.path);
+        }
+        drop(state);
+        self.unpacked.done.notify_all();
     }
 }
 
@@ -188,6 +257,28 @@ impl Drop for Unpacked {
             let _ = fs::remove_dir_all(&own.folder);
         }
     }
+}
+
+fn found(state: &mut State, key: &str) -> Option<(File, u64)> {
+    state.clock += 1;
+    let now = state.clock;
+    let kept = state.copies.get_mut(key)?;
+    kept.used = now;
+    if let Ok(file) = File::open(&kept.path) {
+        return Some((file, kept.size));
+    }
+    if let Some(gone) = state.copies.remove(key) {
+        state.total = state.total.saturating_sub(gone.size);
+    }
+    None
+}
+
+fn reason(name: &str, error: &io::Error) -> Problem {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Problem>())
+        .cloned()
+        .unwrap_or_else(|| broken(name))
 }
 
 fn broken(name: &str) -> Problem {
@@ -279,6 +370,51 @@ fn sweep(base: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(value: &'static str) -> impl FnOnce() -> Result<Box<dyn Read>, Problem> {
+        move || Ok(Box::new(value.as_bytes()) as Box<dyn Read>)
+    }
+
+    #[test]
+    fn plain_copies_are_kept_once_and_the_oldest_make_room() {
+        let base = std::env::temp_dir().join(format!("pulse_sources-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let unpacked = Unpacked::at(&base, 10);
+        assert_eq!(unpacked.keep("a", "a", text("12345")).unwrap().1, 5);
+        assert!(unpacked.holds("a"));
+        assert_eq!(unpacked.keep("a", "a", text("other")).unwrap().1, 5);
+        assert_eq!(unpacked.keep("b", "b", text("123")).unwrap().1, 3);
+        assert!(unpacked.find("a").is_some());
+        assert_eq!(unpacked.keep("c", "c", text("1234")).unwrap().1, 4);
+        assert!(unpacked.find("b").is_none());
+        assert!(unpacked.find("a").is_some() && unpacked.find("c").is_some());
+        assert!(unpacked.keep("d", "d", text("123456789012")).is_err());
+        assert!(!unpacked.holds("d"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_reason_from_the_source_is_passed_on() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other(Problem::new(
+                    ProblemKind::ConnectionLost,
+                    "Lost.",
+                    "",
+                )))
+            }
+        }
+        let base = std::env::temp_dir().join(format!("pulse_sources-why-{}", std::process::id()));
+        let unpacked = Unpacked::at(&base, 100);
+        for name in ["a", "a.gz"] {
+            let problem = unpacked
+                .copy(name, "a.gz", || Ok(Box::new(Fails) as Box<dyn Read>))
+                .unwrap_err();
+            assert_eq!(problem.kind, ProblemKind::ConnectionLost, "{name}");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn each_user_of_a_shared_temporary_folder_gets_their_own() {
